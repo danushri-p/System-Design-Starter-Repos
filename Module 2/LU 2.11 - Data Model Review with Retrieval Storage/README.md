@@ -250,3 +250,41 @@ incident-retrieval-repair/
 ├── README.md                      ← this file — update with your decisions
 └── package.json                   ← npm scripts — do not edit
 ```
+
+---
+
+## Retrieval-Model Decisions
+
+### Decision 1: Embedding storage — native `vector(1536)` per chunk
+Spec said: `embedding vector(1536) NOT NULL` on `incident_chunks`, with an HNSW index using `vector_cosine_ops`; pgvector must be enabled.
+Schema decided: `CREATE EXTENSION IF NOT EXISTS vector;` at the top, `embedding vector(1536) NOT NULL`, plus `idx_incident_chunks_embedding ... USING hnsw (embedding vector_cosine_ops)`.
+Reason: A `TEXT` embedding is just a string — it cannot be compared with the `<=>` cosine-distance operator or indexed for nearest-neighbour search, so every "similar incidents" lookup would mean parsing and scanning every row. The native type enforces the 1,536 dimensions of the embedding model, and the HNSW index serves the query that runs every time a responder opens an incident. `NOT NULL` guarantees no chunk is stored that can never be found.
+
+### Decision 2: ON DELETE CASCADE from chunks to incidents
+Spec said: `incident_id BIGINT NOT NULL REFERENCES incidents(id) ON DELETE CASCADE` — a chunk has no meaning without its incident.
+Schema decided: `incident_id` is `BIGINT` (matching `incidents.id` BIGSERIAL), `NOT NULL`, with an explicit `ON DELETE CASCADE`, and a B-tree index `idx_incident_chunks_incident_id`.
+Reason: Chunks are derived data; `incidents` is the source of truth. Without the cascade, deleting an incident leaves orphan vectors that still surface in similarity results and cite an incident that no longer exists (or, with a plain FK, the delete is blocked until someone cleans chunks by hand). The `incident_id` index makes the cascade and the re-embedding step ("delete/replace all chunks of incident X") fast instead of a full scan. `INTEGER` was rejected because it mismatches the `bigint` PK and would overflow first.
+
+### Decision 3: Denormalised filter metadata (`team_id`, `severity`) on each chunk
+Spec said: `team_id BIGINT NOT NULL` and `severity TEXT NOT NULL` on `incident_chunks` as denormalised filter metadata.
+Schema decided: Both columns copied onto every chunk, both `NOT NULL`.
+Reason: The retrieval query is hybrid — "3 most similar past P1 incidents for this team, excluding the current one" — so the filter and the similarity ranking must run in one query against one table without a join on the hot path. The cost is drift: when an incident's team or severity changes, the application must update its chunks' copies (or re-chunk), otherwise filtered search silently returns wrong results. `NOT NULL` prevents chunks that no filter can ever match.
+
+## Rejected Shape
+
+### Shape: single `incidents.embedding` column
+What it was: `ALTER TABLE incidents ADD COLUMN embedding TEXT;` — one embedding per incident, stored on the authoritative table.
+Why rejected: It is the wrong cardinality. An incident's description is long, multi-paragraph text, and embedding models have input limits; the correct model is one-to-many (one incident → many chunks, each with its own vector), which is exactly what `incident_chunks` is. It was also `TEXT`, so not searchable as a vector at all, and it mixes derived data into the source-of-truth table.
+What would break: A long description forced into one vector either gets truncated at the model's input limit (later paragraphs — often the resolution — are never embedded and can never be matched) or gets averaged into one blurry vector that is "a bit about everything". A responder's query about one specific symptom mentioned in paragraph four would not land near that incident, so retrieval granularity is lost and recall drops; the chatbot then grounds its summary on the wrong incidents. Editing one paragraph would also force re-embedding the whole incident, and you could not cite which passage matched.
+
+## Test Results
+
+```
+1..20
+ok 1 - incidents table exists
+...
+ok 20 - deleting an incident cascades and removes its chunks (ON DELETE CASCADE)
+All tests successful.
+Files=1, Tests=20
+Result: PASS
+```
